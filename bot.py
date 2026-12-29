@@ -652,8 +652,19 @@ async def postKrillionBoard(channel, guildId, puzzle):
     krillionStore.set_board(guildId, puzzle, channel.id, posted.id)
 
 
-# Take the score out of a shared result, refresh the board, then remove the
-# original share so the channel only keeps the running scorecard.
+# Call out a new score. A failure here must not stop the leaderboard from updating.
+async def announceKrillionScore(channel, name, score, streak):
+    try:
+        await channel.send(
+            krillion.build_score_announcement(name, score, streak),
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
+    except discord.HTTPException as error:
+        print(f"Krillion: could not announce the score: {error}")
+
+
+# Take the score out of a shared result, announce it, refresh the board, then remove
+# the original share so the channel only keeps the announcements and the scorecard.
 async def handleKrillionScore(message, result):
     resetKrillionScores()
 
@@ -666,6 +677,13 @@ async def handleKrillionScore(message, result):
         result["score"],
         result["emojis"],
     )
+
+    # Announced before the board goes up so the leaderboard stays at the bottom
+    streak = krillionStore.record_streak(message.guild.id, author.id, result["puzzle"])
+    if streak is not None:
+        await announceKrillionScore(
+            message.channel, author.display_name, result["score"], streak
+        )
 
     await postKrillionBoard(message.channel, message.guild.id, result["puzzle"])
 

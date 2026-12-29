@@ -236,6 +236,12 @@ def escape_markdown(text):
     return _MARKDOWN.sub(r'\\\1', text)
 
 
+def build_score_announcement(name, score, streak):
+    return "**{}** just scored {} on today's Krillion! This is their {} day streak".format(
+        escape_markdown(name), score, streak
+    )
+
+
 def build_leaderboard_content(puzzle, entries):
     """Render the leaderboard as (title, description, footer)."""
     title = '\U0001F990 Krillion #{} Leaderboard'.format(puzzle)
@@ -532,7 +538,7 @@ class KrillionStore(object):
             return False
 
         # meta is carried across because the weekly rollup needs to remember which
-        # week it last posted, and that outlives any single day of scores.
+        # week it last posted, and streaks span days. Both outlive a day of scores.
         meta = self.data.get('meta', {})
         self.data = self._empty(window)
         self.data['meta'] = meta
@@ -576,6 +582,26 @@ class KrillionStore(object):
             'submitted_at': existing['submitted_at'] if existing else (submitted_at or time.time()),
         }
         self.save()
+
+    def record_streak(self, guild_id, user_id, puzzle):
+        """Count a score towards the user's streak and return its new length.
+
+        Consecutive puzzle numbers are what make a streak, so posting either side
+        of the 10:00 PM reset cannot break or double count one. Returns None when
+        the puzzle is not newer than the last one counted, as with a correction.
+        """
+        streaks = self._guild_meta(guild_id, create=True).setdefault('streaks', {})
+        previous = streaks.get(str(user_id))
+
+        if previous and puzzle <= previous['last_puzzle']:
+            return None
+
+        continues = previous and puzzle == previous['last_puzzle'] + 1
+        length = previous['length'] + 1 if continues else 1
+
+        streaks[str(user_id)] = {'length': length, 'last_puzzle': puzzle}
+        self.save()
+        return length
 
     def get_entries(self, guild_id, puzzle):
         bucket = self._puzzle_bucket(guild_id, puzzle)
