@@ -41,11 +41,11 @@ emojiResponse = []
 krillionStore = krillion.KrillionStore()
 krillionWindow = None
 
-# The weekly rollup reads a week of channel history, so it is kept well clear of the
-# one second loop: never two at once, and a failed attempt waits before trying again.
-KRILLION_WEEKLY_RETRY_SECONDS = 300
-krillionWeeklyChecked = 0.0
-krillionWeeklyRunning = False
+# Streak setup and the weekly rollup read channel history, so they are kept well clear
+# of the one second loop: never two at once, and a failed attempt waits before retrying.
+KRILLION_HISTORY_RETRY_SECONDS = 300
+krillionHistoryChecked = 0.0
+krillionHistoryRunning = False
 
 emojiLetters = [
     "\N{REGIONAL INDICATOR SYMBOL LETTER A}",
@@ -333,8 +333,8 @@ async def fun():
     # global USER_ID
     # global refreshTimer
     global krillionWindow
-    global krillionWeeklyChecked
-    global krillionWeeklyRunning
+    global krillionHistoryChecked
+    global krillionHistoryRunning
 
     # Wipe Krillion scores when the 10PM Mountain window rolls over. Guarded on the
     # window key so this only touches the store once per day.
@@ -347,17 +347,18 @@ async def fun():
         except Exception as error:
             print(f"Krillion: daily reset failed: {error}")
 
-    # Post the weekly rollup once Monday 10PM Mountain has passed. Reading a week of
-    # history takes seconds, so it runs off to the side instead of holding up the
-    # timers below, and the flag keeps a slow run from being started twice.
+    # Set up streaks on first start, and post the weekly rollup once Monday 10PM
+    # Mountain has passed. Reading history takes seconds, so it runs off to the side
+    # instead of holding up the timers below, and the flag keeps a slow run from
+    # being started twice.
     if (
         bot.is_ready()
-        and not krillionWeeklyRunning
-        and time.time() - krillionWeeklyChecked > KRILLION_WEEKLY_RETRY_SECONDS
+        and not krillionHistoryRunning
+        and time.time() - krillionHistoryChecked > KRILLION_HISTORY_RETRY_SECONDS
     ):
-        krillionWeeklyChecked = time.time()
-        krillionWeeklyRunning = True
-        bot.loop.create_task(krillionWeekly())
+        krillionHistoryChecked = time.time()
+        krillionHistoryRunning = True
+        bot.loop.create_task(krillionHistoryTasks())
 
     # Check all timers for end time
     # First pass: identify expired timers
@@ -729,8 +730,32 @@ def krillionNameLookup(guild):
     return lookup
 
 
-# Read a week of leaderboards back out of the channel. The shares themselves were
-# deleted as they were counted, so these embeds are the only surviving scores.
+# Read leaderboards back out of a channel. The shares themselves were deleted as they
+# were counted, so these embeds are the only surviving scores.
+async def readKrillionBoards(channel, lookup, after=None, before=None):
+    async for message in channel.history(limit=None, after=after, before=before):
+        if message.author.id != bot.user.id or not message.embeds:
+            continue
+
+        embed = message.embeds[0]
+        title = embed.title if embed.title is not discord.Embed.Empty else None
+        description = (
+            embed.description
+            if embed.description is not discord.Embed.Empty
+            else None
+        )
+
+        board = krillion.parse_board_embed(title, description)
+        if board is None:
+            continue
+
+        for entry in board["entries"]:
+            entry["user_id"] = lookup.get(entry["name"].casefold())
+
+        board["posted_at"] = message.created_at.replace(tzinfo=timezone.utc).timestamp()
+        yield board
+
+
 async def collectKrillionWeek(guild, start, end):
     channel = resolveKrillionChannel(guild)
     channels = [channel] if channel else readableKrillionChannels(guild)
@@ -745,28 +770,7 @@ async def collectKrillionWeek(guild, start, end):
 
     for target in channels:
         try:
-            async for message in target.history(limit=None, after=after, before=before):
-                if message.author.id != bot.user.id or not message.embeds:
-                    continue
-
-                embed = message.embeds[0]
-                title = embed.title if embed.title is not discord.Embed.Empty else None
-                description = (
-                    embed.description
-                    if embed.description is not discord.Embed.Empty
-                    else None
-                )
-
-                board = krillion.parse_board_embed(title, description)
-                if board is None:
-                    continue
-
-                for entry in board["entries"]:
-                    entry["user_id"] = lookup.get(entry["name"].casefold())
-
-                board["posted_at"] = (
-                    message.created_at.replace(tzinfo=timezone.utc).timestamp()
-                )
+            async for board in readKrillionBoards(target, lookup, after, before):
                 boards.append(board)
         except discord.HTTPException as error:
             print(f"Krillion: could not read #{target.name} history: {error}")
@@ -807,8 +811,6 @@ async def postKrillionWeekly(guild, weekKey, channel=None, skipEmpty=False):
 # is recorded on disk rather than in memory, so a bot that was down at 10PM still
 # posts when it comes back and never posts the same week twice.
 async def krillionWeekly():
-    global krillionWeeklyRunning
-
     try:
         weekKey = krillion.weekly_window_key()
 
@@ -834,8 +836,53 @@ async def krillionWeekly():
                 krillionStore.set_meta(guild.id, "weekly_last_posted", weekKey)
     except Exception as error:
         print(f"Krillion: weekly rollup failed: {error}")
+
+
+# Seed a guild's streaks from its old leaderboards and introduce them, once ever. The
+# guild is only marked done after the message goes out, so any failure is retried.
+async def setUpKrillionStreaks(guild):
+    if krillionStore.get_meta(guild.id, "streaks_introduced"):
+        return
+
+    # No leaderboard has been posted here yet, so there is nowhere to introduce streaks
+    channel = resolveKrillionChannel(guild)
+    if channel is None:
+        return
+
+    lookup = krillionNameLookup(guild)
+    boards = [board async for board in readKrillionBoards(channel, lookup)]
+    krillionStore.merge_streak_history(guild.id, krillion.puzzles_by_player(boards))
+
+    rows = []
+    today = krillion.expected_puzzle(boards)
+    for userId, length in krillionStore.active_streaks(guild.id, today).items():
+        member = guild.get_member(int(userId))
+        if member is not None:
+            rows.append({"name": member.display_name, "length": length})
+
+    title, description, footer = krillion.build_streaks_content(rows)
+    intro = discord.Embed(
+        title=title, description=description, colour=discord.Colour(0x1B4F72)
+    )
+    intro.set_footer(text=footer)
+
+    await channel.send(embed=intro, allowed_mentions=discord.AllowedMentions.none())
+    krillionStore.set_meta(guild.id, "streaks_introduced", True)
+
+
+async def krillionHistoryTasks():
+    global krillionHistoryRunning
+
+    try:
+        for guild in bot.guilds:
+            try:
+                await setUpKrillionStreaks(guild)
+            except Exception as error:
+                print(f"Krillion: streak setup failed for {guild.name}: {error}")
+
+        await krillionWeekly()
     finally:
-        krillionWeeklyRunning = False
+        krillionHistoryRunning = False
 
 
 # Post a weekly rollup on demand, counting back whole weeks from the current one
