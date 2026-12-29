@@ -236,6 +236,12 @@ def escape_markdown(text):
     return _MARKDOWN.sub(r'\\\1', text)
 
 
+def build_score_announcement(name, score, streak):
+    return "**{}** just scored {} on today's Krillion! This is their {} day streak".format(
+        escape_markdown(name), score, streak
+    )
+
+
 def build_leaderboard_content(puzzle, entries):
     """Render the leaderboard as (title, description, footer)."""
     title = '\U0001F990 Krillion #{} Leaderboard'.format(puzzle)
@@ -380,6 +386,61 @@ def weekly_leaderboard(stats, puzzles):
     rows.sort(key=lambda row: (-row['average'], -row['plays'], row['name'].casefold()))
 
     return rows
+
+
+def puzzles_by_player(boards):
+    """Collect the puzzles each recognised member appears on across past boards.
+
+    Every board counts, not just the newest per puzzle: one reposted after the
+    daily wipe only lists whoever posted late.
+    """
+    played = {}
+    for board in boards:
+        for entry in board['entries']:
+            if entry.get('user_id'):
+                played.setdefault(str(entry['user_id']), set()).add(board['puzzle'])
+    return played
+
+
+def expected_puzzle(boards, now=None):
+    """Work out today's puzzle number from the newest board, one puzzle per day."""
+    if not boards:
+        return None
+
+    newest = max(boards, key=lambda board: (board['puzzle'], board['posted_at']))
+    posted = datetime.fromtimestamp(newest['posted_at'], pytz.utc)
+    elapsed = (
+        datetime.strptime(current_window_key(now), '%Y-%m-%d')
+        - datetime.strptime(current_window_key(posted), '%Y-%m-%d')
+    )
+    return newest['puzzle'] + elapsed.days
+
+
+def build_streaks_content(rows):
+    """Render the one-time streak introduction as (title, description, footer)."""
+    title = '\U0001F990 Krillion Streaks'
+    footer = 'Post a score every day to keep your streak going'
+
+    if not rows:
+        return title, 'Streaks are now being tracked! Nobody has one going yet.', footer
+
+    ordered = sorted(rows, key=lambda row: (-row['length'], row['name'].casefold()))
+
+    blocks = ["Streaks are now being tracked! Here's where everyone stands:\n"]
+    used = len(blocks[0])
+    hidden = 0
+    for row in ordered:
+        block = '**{}** \u2014 {} day streak'.format(escape_markdown(row['name']), row['length'])
+        if hidden or used + len(block) > _DESCRIPTION_BUDGET:
+            hidden += 1
+            continue
+        blocks.append(block)
+        used += len(block) + 1
+
+    if hidden:
+        blocks.append('\u2026and {} more'.format(hidden))
+
+    return title, '\n'.join(blocks), footer
 
 
 def _puzzles_label(puzzles):
@@ -532,7 +593,7 @@ class KrillionStore(object):
             return False
 
         # meta is carried across because the weekly rollup needs to remember which
-        # week it last posted, and that outlives any single day of scores.
+        # week it last posted, and streaks span days. Both outlive a day of scores.
         meta = self.data.get('meta', {})
         self.data = self._empty(window)
         self.data['meta'] = meta
@@ -576,6 +637,61 @@ class KrillionStore(object):
             'submitted_at': existing['submitted_at'] if existing else (submitted_at or time.time()),
         }
         self.save()
+
+    def record_streak(self, guild_id, user_id, puzzle):
+        """Count a score towards the user's streak and return its new length.
+
+        Consecutive puzzle numbers are what make a streak, so posting either side
+        of the 10:00 PM reset cannot break or double count one. Returns None when
+        the puzzle is not newer than the last one counted, as with a correction.
+        """
+        streaks = self._guild_meta(guild_id, create=True).setdefault('streaks', {})
+        previous = streaks.get(str(user_id))
+
+        if previous and puzzle <= previous['last_puzzle']:
+            return None
+
+        continues = previous and puzzle == previous['last_puzzle'] + 1
+        length = previous['length'] + 1 if continues else 1
+
+        streaks[str(user_id)] = {'length': length, 'last_puzzle': puzzle}
+        self.save()
+        return length
+
+    def merge_streak_history(self, guild_id, played):
+        """Extend streaks with puzzles recovered from past boards.
+
+        Merges with what is already stored, so it is safe to repeat and cannot
+        lose a score that arrived while the history was being read.
+        """
+        merged = {user_id: set(puzzles) for user_id, puzzles in played.items()}
+
+        guild = self.data.get('guilds', {}).get(str(guild_id), {})
+        for puzzle, bucket in guild.get('puzzles', {}).items():
+            for user_id in bucket.get('scores', {}):
+                merged.setdefault(user_id, set()).add(int(puzzle))
+
+        streaks = self._guild_meta(guild_id, create=True).setdefault('streaks', {})
+        for user_id, streak in streaks.items():
+            last = streak['last_puzzle']
+            merged.setdefault(user_id, set()).update(range(last - streak['length'] + 1, last + 1))
+
+        for user_id, puzzles in merged.items():
+            last = max(puzzles)
+            length = 1
+            while last - length in puzzles:
+                length += 1
+            streaks[user_id] = {'length': length, 'last_puzzle': last}
+
+        self.save()
+
+    def active_streaks(self, guild_id, today):
+        """Return {user_id: length} for streaks that today's puzzle can still extend."""
+        return {
+            user_id: streak['length']
+            for user_id, streak in self.get_meta(guild_id, 'streaks', {}).items()
+            if today is not None and streak['last_puzzle'] >= today - 1
+        }
 
     def get_entries(self, guild_id, puzzle):
         bucket = self._puzzle_bucket(guild_id, puzzle)
